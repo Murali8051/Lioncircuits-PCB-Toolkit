@@ -32,18 +32,24 @@ import subprocess
 import sys
 
 
+# InteractiveHtmlBom can take minutes on large boards (a 10-layer,
+# 1000-part board spent over a minute just compressing its data).
+IBOM_TIMEOUT_S = 600
+
+
 def export_ibom(board, out_dir, bom_rows, board_path, filename="ibom.html"):
     """Try InteractiveHtmlBom first; fall back to a static HTML table.
 
-    Returns (path_to_html_file, used_real_ibom: bool).
+    Returns (path_to_html_file, used_real_ibom: bool, reason: str), where
+    reason says why the real tool wasn't used ("" when it was).
     """
-    real_path = _try_real_ibom(board_path, out_dir)
+    real_path, reason = _try_real_ibom(board_path, out_dir)
     if real_path:
-        return real_path, True
+        return real_path, True, ""
 
     path = os.path.join(out_dir, filename)
     _write_fallback_html(bom_rows, path)
-    return path, False
+    return path, False, reason
 
 
 def _candidate_plugin_root_patterns():
@@ -72,14 +78,52 @@ def _candidate_plugin_root_patterns():
     ]
 
 
+def _current_kicad_version():
+    try:
+        import pcbnew
+        return pcbnew.GetMajorMinorVersion()  # e.g. "10.0"
+    except Exception:
+        return ""
+
+
 def _find_generate_script():
     """Locate a manually-copied or PCM-installed generate_interactive_bom.py
-    under any of KiCad's known third-party plugin directories."""
+    under any of KiCad's known third-party plugin directories, preferring
+    the copy installed for the running KiCad version (an older copy left
+    in e.g. KiCad/8.0 is only used if there's none for this version)."""
+    matches = []
     for pattern in _candidate_plugin_root_patterns():
         for root in glob.glob(pattern):
-            for match in glob.glob(os.path.join(root, "**", "generate_interactive_bom.py"),
-                                    recursive=True):
-                return match
+            matches += glob.glob(os.path.join(root, "**", "generate_interactive_bom.py"),
+                                 recursive=True)
+    if not matches:
+        return None
+    version = _current_kicad_version()
+    tag = os.sep + version + os.sep if version else None
+    matches.sort(key=lambda m: 0 if tag and tag in m else 1)
+    return matches[0]
+
+
+def _python_executable():
+    """A real Python interpreter to run InteractiveHtmlBom with.
+
+    Inside KiCad, sys.executable is usually KiCad itself (kicad.exe /
+    pcbnew), not Python, so passing it a .py script just launches KiCad
+    with unknown arguments. Look for the Python that ships next to it.
+    Returns None if no interpreter is found (caller falls back).
+    """
+    exe = sys.executable or ""
+    if os.path.basename(exe).lower().startswith("python"):
+        return exe
+    ver = "{0}.{1}".format(*sys.version_info[:2])
+    dirs = [os.path.dirname(exe), sys.exec_prefix, os.path.join(sys.exec_prefix, "bin")]
+    names = (["python.exe", "pythonw.exe"] if os.name == "nt"
+             else ["python" + ver, "python3", "python"])
+    for d in dirs:
+        for name in names:
+            cand = os.path.join(d, name)
+            if d and os.path.isfile(cand):
+                return cand
     return None
 
 
@@ -89,47 +133,65 @@ def _try_real_ibom(board_path, out_dir):
     Preference order: a pip-installed `generate_interactive_bom` console
     script on PATH, then a `generate_interactive_bom.py` found under
     KiCad's plugin directories, run with the same Python that's running
-    this plugin (sys.executable — inside pcbnew's scripting environment
-    that's KiCad's own bundled Python, which is what the tool needs).
+    this plugin's interpreter (see _python_executable — KiCad's bundled
+    Python, which can import pcbnew as the tool needs).
 
-    Returns the path to the generated HTML file, or None if the tool
-    isn't available or the run failed for any reason — callers fall back
-    to the static table in either case, so this never raises.
+    Returns (path_to_html_or_None, reason). When the path is None, reason
+    says why, so the export summary can show it. Never raises.
     """
     if not board_path or not os.path.isfile(board_path):
-        return None  # unsaved board — nothing on disk for the CLI to read
+        return None, "the board isn't saved to disk yet"
 
     exe = shutil.which("generate_interactive_bom")
     if exe:
         cmd = [exe]
     else:
         script = _find_generate_script()
+        python = _python_executable()
         if not script:
-            return None
-        cmd = [sys.executable, script]
+            return None, "InteractiveHtmlBom isn't installed"
+        if not python:
+            return None, "couldn't find KiCad's Python interpreter to run it"
+        cmd = [python, script]
 
     os.makedirs(out_dir, exist_ok=True)
     before = set(os.listdir(out_dir))
     try:
+        # INTERACTIVE_HTML_BOM_NO_DISPLAY is InteractiveHtmlBom's switch for
+        # running without a GUI; we never show its window, and without it
+        # the tool insists on wxPython and a display.
+        env = dict(os.environ, INTERACTIVE_HTML_BOM_NO_DISPLAY="1")
         subprocess.run(
             cmd + ["--no-browser", "--dest-dir", out_dir, board_path],
-            check=True, capture_output=True, timeout=120,
+            check=True, capture_output=True, timeout=IBOM_TIMEOUT_S, env=env,
         )
-    except Exception:
-        return None
+    except subprocess.TimeoutExpired:
+        return None, f"it timed out after {IBOM_TIMEOUT_S} s"
+    except subprocess.CalledProcessError as exc:
+        return None, "it failed: " + _last_line(exc.stderr or exc.stdout)
+    except Exception as exc:  # noqa: BLE001 - e.g. OSError launching it
+        return None, f"it couldn't be started: {exc}"
 
     after = set(os.listdir(out_dir))
     new_html = sorted(f for f in (after - before) if f.lower().endswith(".html"))
     if new_html:
-        return os.path.join(out_dir, new_html[0])
+        return os.path.join(out_dir, new_html[0]), ""
 
     # Re-running with the same board name overwrites its own previous
     # output, so the "new files" diff can come up empty on a second run —
     # fall back to whatever ibom-looking html is already sitting there.
     existing = sorted(f for f in after if f.lower().endswith(".html") and "ibom" in f.lower())
     if existing:
-        return os.path.join(out_dir, existing[0])
-    return None
+        return os.path.join(out_dir, existing[0]), ""
+    return None, "it ran but didn't produce an HTML file"
+
+
+def _last_line(output):
+    """Last non-empty line of a subprocess's output, for error messages."""
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", "replace")
+    lines = [l.strip() for l in (output or "").splitlines() if l.strip()]
+    return lines[-1][:200] if lines else "no error message"
 
 
 def _write_fallback_html(bom_rows, path):

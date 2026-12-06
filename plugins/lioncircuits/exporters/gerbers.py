@@ -9,8 +9,9 @@ the earlier "jini_2_double_sde" sample this exporter originally matched):
   DRILL.DRL (plated holes), NPTH.DRL (non-plated holes), SLOT.DRL
   (milled slots), DRLMAP.GBR + DRLDRAW.GBR (drill legend/map)
 
-No bottom paste, no Gerber_BoardOut.gbr duplicate this time (both of
-those were specific to the older sample).
+BOTTOMPASTE.GBP is added only when some pad opens the bottom paste layer
+(bottom-side SMD parts; the sample package was single-sided). No
+Gerber_BoardOut.gbr duplicate (specific to the older sample).
 
 Note: KiCad's PLOT_CONTROLLER always emits current-spec RS-274X (its own
 %FSLAX...% precision, modern D-code selection, G04 comment lines). The
@@ -47,7 +48,10 @@ def _layer_plan(board):
 
     n = board.GetCopperLayerCount()
     for i in range(1, n - 1):
-        layer_id = pcbnew.In1_Cu + (i - 1)
+        # Look up In1_Cu, In2_Cu, ... by name. Don't compute In1_Cu + k:
+        # KiCad 9 renumbered layers so copper IDs are no longer
+        # consecutive, and In1_Cu + 1 lands on F_SilkS, + 3 on B_SilkS, etc.
+        layer_id = getattr(pcbnew, "In{0}_Cu".format(i))
         plan.append((layer_id, "INNER{0}.G{1}".format(i, i + 1)))
 
     if n > 1:
@@ -59,9 +63,34 @@ def _layer_plan(board):
         (pcbnew.F_SilkS, "TOPSILK.GTO"),
         (pcbnew.B_SilkS, "BOTTOMSILK.GBO"),
         (pcbnew.F_Paste, "TOPPASTE.GTP"),
-        (pcbnew.Edge_Cuts, "OUTLINE.GKO"),
     ]
+    if _needs_bottom_paste(board):
+        plan.append((pcbnew.B_Paste, "BOTTOMPASTE.GBP"))
+    plan.append((pcbnew.Edge_Cuts, "OUTLINE.GKO"))
     return plan
+
+
+def _needs_bottom_paste(board):
+    """True if any pad opens the bottom paste layer (bottom-side SMD
+    parts), i.e. the board needs a bottom stencil. Bottom pads without a
+    paste opening (e.g. solder jumpers) don't count."""
+    for fp in board.GetFootprints():
+        for pad in fp.Pads():
+            if pad.IsOnLayer(pcbnew.B_Paste):
+                return True
+    return False
+
+
+def clean_output_dir(out_dir):
+    """Delete files left in the plugin's gerbers folder by a previous run,
+    so stale layers/drill files can never end up in this run's zip. Only
+    plain files directly inside out_dir are removed (not subfolders)."""
+    if not os.path.isdir(out_dir):
+        return
+    for fname in os.listdir(out_dir):
+        path = os.path.join(out_dir, fname)
+        if os.path.isfile(path):
+            os.remove(path)
 
 
 def _rename_to(src_path, out_dir, target_name):
@@ -206,11 +235,15 @@ def export_drill(board, out_dir):
     if gerber_fmt is not None:
         _try_set(writer, "SetMapFileFormat", gerber_fmt)
 
+    before = set(os.listdir(out_dir))
     writer.CreateDrillandMapFilesSet(out_dir, True, True)
+    created = sorted(set(os.listdir(out_dir)) - before)
 
-    # --- Sort generated files: PTH vs NPTH, and pick up the map file ---
+    # --- Sort the files this run created: PTH vs NPTH ---
+    # Only look at new files, so leftovers from an earlier export (e.g. an
+    # old NPTH.DRL) can never be picked instead of the fresh output.
     pth_path, npth_path = None, None
-    for fname in os.listdir(out_dir):
+    for fname in created:
         lower = fname.lower()
         if not lower.endswith(".drl"):
             continue
@@ -231,7 +264,7 @@ def export_drill(board, out_dir):
     # find whatever Gerber-looking map file appeared that isn't one of
     # the layer Gerbers we already named, duplicate it under both
     # DRLMAP.GBR and DRLDRAW.GBR.
-    _safe_step(_collect_drill_map, out_dir)
+    _safe_step(_collect_drill_map, out_dir, created)
 
     # Best-effort slot split: pull any canned-slot (G85) records out of
     # DRILL.DRL into their own SLOT.DRL. If the pattern doesn't match
@@ -244,67 +277,76 @@ def export_drill(board, out_dir):
     return drill_target if pth_path else out_dir
 
 
-def _collect_drill_map(out_dir):
-    known_names = {"top.gtl", "bottom.gbl", "topmask.gts", "bottommask.gbs",
-                    "topsilk.gto", "bottomsilk.gbo", "toppaste.gtp",
-                    "outline.gko", "drlmap.gbr", "drldraw.gbr"}
-    for fname in os.listdir(out_dir):
-        lower = fname.lower()
-        if lower in known_names or not lower.endswith((".gbr", ".ger", ".gb1")):
-            continue
-        if "drl" in lower or "map" in lower or "drill" in lower:
-            src = os.path.join(out_dir, fname)
-            map_path = _rename_to(src, out_dir, "DRLMAP.GBR")
-            shutil.copyfile(map_path, os.path.join(out_dir, "DRLDRAW.GBR"))
-            return map_path
-    return None
+def _collect_drill_map(out_dir, created):
+    """KiCad writes one drill map per drill file (<board>-PTH-drl_map.gbr /
+    <board>-drl_map.gbr and <board>-NPTH-drl_map.gbr). The plated-hole map
+    becomes DRLMAP.GBR (duplicated as DRLDRAW.GBR, as in the sample);
+    the non-plated map is kept as NPTHMAP.GBR instead of leaving it under
+    KiCad's own name."""
+    maps = [f for f in created
+            if f.lower().endswith(".gbr") and "drl_map" in f.lower()]
+    pth_maps = [f for f in maps if "npth" not in f.lower()]
+    npth_maps = [f for f in maps if "npth" in f.lower()]
+    map_path = None
+    if pth_maps:
+        map_path = _rename_to(os.path.join(out_dir, pth_maps[0]), out_dir, "DRLMAP.GBR")
+        shutil.copyfile(map_path, os.path.join(out_dir, "DRLDRAW.GBR"))
+    if npth_maps:
+        _rename_to(os.path.join(out_dir, npth_maps[0]), out_dir, "NPTHMAP.GBR")
+    return map_path
 
 
 _SLOT_LINE_RE = re.compile(r"G85")
 
 
 def _split_slots(drill_path, out_dir):
-    """Heuristic split of canned-slot (G85) records out of an Excellon
-    file into their own SLOT.DRL, matching the sample's per-purpose
-    file layout. Leaves DRILL.DRL untouched if no slot records are found
-    (i.e. this is a no-op safety net, never a required step).
+    """Split canned-slot (G85) records out of an Excellon file into their
+    own SLOT.DRL, matching the sample's per-purpose file layout. Leaves
+    DRILL.DRL untouched if no slot records are found.
+
+    Each record stays under the tool select (T1, T2, ...) it appeared
+    under, so every hole keeps its own drill size in both files.
+    (KiCad 7-10 default to route-mode slots, which have no G85, so this
+    normally finds nothing and DRILL.DRL keeps the slots.)
     """
     with open(drill_path, "r", newline="") as f:
         lines = f.readlines()
+    if not any(_SLOT_LINE_RE.search(l) for l in lines):
+        return None  # nothing to split out — leave DRILL.DRL as-is
 
-    header_lines, tool_lines, body_lines = [], [], []
+    nl = "\r\n" if lines and lines[0].endswith("\r\n") else "\n"
+    header, preamble, drill, slot = [], [], [], []
     in_header = True
+    cur_tool = drill_tool = slot_tool = None
     for line in lines:
         stripped = line.strip()
         if in_header:
-            header_lines.append(line)
+            header.append(line)
             if stripped == "%":
                 in_header = False
             continue
-        if stripped.startswith("T") and stripped[1:2].isdigit() and "X" not in stripped and "Y" not in stripped:
-            tool_lines.append(line)
+        if re.match(r"^T\d+$", stripped):
+            cur_tool = line
+            continue
+        if stripped.startswith("M30"):
+            continue
+        if cur_tool is None:
+            preamble.append(line)  # G90 / G05 etc. before the first tool
+            continue
+        if _SLOT_LINE_RE.search(line):
+            if slot_tool is not cur_tool:
+                slot.append(cur_tool)
+                slot_tool = cur_tool
+            slot.append(line)
         else:
-            body_lines.append(line)
-
-    slot_lines = [l for l in body_lines if _SLOT_LINE_RE.search(l)]
-    if not slot_lines:
-        return None  # nothing to split out — leave DRILL.DRL as-is
-
-    round_lines = [l for l in body_lines if not _SLOT_LINE_RE.search(l)]
+            if drill_tool is not cur_tool:
+                drill.append(cur_tool)
+                drill_tool = cur_tool
+            drill.append(line)
 
     slot_path = os.path.join(out_dir, "SLOT.DRL")
-    with open(slot_path, "w", newline="") as f:
-        f.writelines(header_lines)
-        f.writelines(tool_lines)
-        f.writelines(slot_lines)
-        if not slot_lines[-1].strip().startswith("M30"):
-            f.write("M30\r\n")
-
-    with open(drill_path, "w", newline="") as f:
-        f.writelines(header_lines)
-        f.writelines(tool_lines)
-        f.writelines(round_lines)
-        if not round_lines or not round_lines[-1].strip().startswith("M30"):
-            f.write("M30\r\n")
-
+    for path, body in ((slot_path, slot), (drill_path, drill)):
+        with open(path, "w", newline="") as f:
+            f.writelines(header + preamble + body)
+            f.write("M30" + nl)
     return slot_path

@@ -26,20 +26,74 @@ def _natural_key(ref):
     return [int(p) if p.isdigit() else p for p in parts]
 
 
+# Field names people commonly use for the manufacturer part number,
+# matched case-insensitively. The first one present on a footprint wins.
+MPN_FIELD_ALIASES = [
+    "MPN", "Manufacturer Part Number", "Manufacturer_Part_Number",
+    "Mfr PN", "Mfr_PN", "MFR PN", "MfrPN", "Mfr. No.", "Mfr No", "Mfr Part #",
+    "MPN#", "Manufacturer PN", "Mfg Part Number", "Mfg PN",
+]
+# Deliberately not matched: generic "Part Number"/"PN", which often hold
+# an internal or supplier part number rather than the manufacturer's.
+
+_DNP_TRUE = {"1", "yes", "true", "dnp", "x", "y"}
+
+
+def _fields(fp):
+    """All footprint fields as {name: text}, across KiCad 7/8/9/10 APIs."""
+    out = {}
+    try:  # KiCad 8+: footprint fields are PCB_FIELD objects
+        for fld in fp.GetFields():
+            out[fld.GetName()] = fld.GetText()
+        return out
+    except AttributeError:
+        pass
+    try:  # KiCad 6/7: fields are a properties dict
+        for name, text in fp.GetProperties().items():
+            out[str(name)] = str(text)
+    except AttributeError:
+        pass
+    return out
+
+
 def _get_field(fp, field_name):
-    """Best-effort read of a footprint field across KiCad 6/7/8 API variants."""
-    try:
-        if fp.HasFieldByName(field_name):
-            return fp.GetFieldByName(field_name).GetText()
-    except AttributeError:
-        pass
-    try:
-        props = fp.GetProperties()
-        if field_name in props:
-            return props[field_name]
-    except AttributeError:
-        pass
+    """Case-insensitive field lookup. "MPN" also matches the common
+    aliases in MPN_FIELD_ALIASES (Mfr PN, Manufacturer_Part_Number, ...)."""
+    fields = {k.strip().lower(): v for k, v in _fields(fp).items()}
+    names = MPN_FIELD_ALIASES if field_name == "MPN" else [field_name]
+    for name in names:
+        val = fields.get(name.lower(), "")
+        if val and val.strip() and val.strip() != "~":
+            return val.strip()
     return ""
+
+
+def is_dnp(fp):
+    """True if the footprint is marked Do Not Populate: KiCad 8+'s DNP
+    attribute, or (any version) a DNP field set to 1/yes/true/DNP/x."""
+    try:
+        if fp.IsDNP():
+            return True
+    except AttributeError:
+        pass
+    return _get_field(fp, "DNP").lower() in _DNP_TRUE
+
+
+def _excluded_from_bom(fp):
+    try:
+        import pcbnew
+        if fp.GetAttributes() & pcbnew.FP_EXCLUDE_FROM_BOM:
+            return True
+    except (ImportError, AttributeError):
+        pass
+    return is_dnp(fp)
+
+
+def missing_mpn_refs(board):
+    """References of BOM parts that have no MPN in any recognised field."""
+    refs = [fp.GetReference() for fp in board.GetFootprints()
+            if not _excluded_from_bom(fp) and not _get_field(fp, "MPN")]
+    return sorted(refs, key=_natural_key)
 
 
 def export_bom(board, out_dir, filename="bom_for_assembly.csv"):
@@ -61,13 +115,9 @@ def export_bom(board, out_dir, filename="bom_for_assembly.csv"):
 
     groups = {}
     for fp in board.GetFootprints():
-        # Skip footprints explicitly excluded from BOM (KiCad 7+).
-        try:
-            import pcbnew
-            if fp.GetAttributes() & pcbnew.FP_EXCLUDE_FROM_BOM:
-                continue
-        except AttributeError:
-            pass
+        # Skip footprints excluded from BOM or marked DNP.
+        if _excluded_from_bom(fp):
+            continue
 
         value = fp.GetValue()
         footprint_name = str(fp.GetFPID().GetLibItemName())
@@ -131,20 +181,11 @@ def _quote_groups(board, number_of_boards):
     """Group footprints by MPN (falling back to Value when no MPN field is
     set) and return quote rows: (mpn, description, required_qty, alternates).
     """
-    try:
-        import pcbnew
-    except ImportError:
-        pcbnew = None
-
     groups = {}
     order = []
     for fp in board.GetFootprints():
-        if pcbnew is not None:
-            try:
-                if fp.GetAttributes() & pcbnew.FP_EXCLUDE_FROM_BOM:
-                    continue
-            except AttributeError:
-                pass
+        if _excluded_from_bom(fp):
+            continue
 
         mpn = _get_field(fp, "MPN")
         value = fp.GetValue()
